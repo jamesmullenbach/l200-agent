@@ -207,6 +207,7 @@ my_env.tfvars
 .env
 .google-agents-cli/
 /artifacts/
+deployment_metadata.json
 deployment_metadata.json.lock
 
 # A2A Inspector

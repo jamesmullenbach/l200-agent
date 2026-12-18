@@ -28,6 +28,8 @@ Flow:
 """
 
 import json
+import logging
+import os
 from collections.abc import Iterator
 from typing import Any
 
@@ -36,7 +38,12 @@ from google.adk.agents.context import Context
 from google.adk.apps import App, ResumabilityConfig
 from google.adk.events import Event, RequestInput
 from google.adk.models import Gemini
+from google.adk.plugins.bigquery_agent_analytics_plugin import (
+    BigQueryAgentAnalyticsPlugin,
+    BigQueryLoggerConfig,
+)
 from google.adk.workflow import Workflow, node
+from google.cloud import bigquery
 from google.genai import types
 from pydantic import BaseModel, ValidationError
 
@@ -398,10 +405,43 @@ def build_workflow(review_node: Any = review_agent) -> Workflow:
     )
 
 
+def _build_plugins() -> list[Any]:
+    """Initialize optional BigQuery Agent Analytics when a GCP project is set."""
+    project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+    if not project_id or project_id == "your-gcp-project-id":
+        return []
+
+    dataset_id = os.environ.get("BQ_ANALYTICS_DATASET_ID", "adk_agent_analytics")
+    location = os.environ.get("GOOGLE_CLOUD_AGENT_ENGINE_LOCATION") or os.environ.get(
+        "GOOGLE_CLOUD_LOCATION", "us-east1"
+    )
+    if location == "global":
+        location = "us-east1"
+
+    try:
+        bq = bigquery.Client(project=project_id)
+        bq.create_dataset(f"{project_id}.{dataset_id}", exists_ok=True)
+        return [
+            BigQueryAgentAnalyticsPlugin(
+                project_id=project_id,
+                dataset_id=dataset_id,
+                location=location,
+                config=BigQueryLoggerConfig(
+                    gcs_bucket_name=os.environ.get("BQ_ANALYTICS_GCS_BUCKET"),
+                    connection_id=os.environ.get("BQ_ANALYTICS_CONNECTION_ID"),
+                ),
+            )
+        ]
+    except Exception as exc:
+        logging.warning("Failed to initialize BigQuery Analytics: %s", exc)
+        return []
+
+
 root_agent = build_workflow()
 
 app = App(
     root_agent=root_agent,
     name="app",
+    plugins=_build_plugins(),
     resumability_config=ResumabilityConfig(is_resumable=True),
 )
