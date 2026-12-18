@@ -1,0 +1,15 @@
+[project]
+name = "submission-frontend"
+version = "0.1.0"
+description = "Standalone Manager Approval Dashboard for Ambient Expense Agent on Vertex AI Agent Runtime"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "google-adk>=2.14.1,<3.0.0",
+    "google-cloud-aiplatform>=1.88.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

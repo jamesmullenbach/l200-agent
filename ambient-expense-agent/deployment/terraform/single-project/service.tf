@@ -133,6 +133,7 @@ resource "google_vertex_ai_reasoning_engine" "app" {
       spec[0].source_code_spec,
       spec[0].deployment_spec,
       spec[0].agent_card,
+      spec[0].class_methods,
     ]
   }
 
