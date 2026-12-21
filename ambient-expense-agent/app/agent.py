@@ -30,14 +30,18 @@ Flow:
 import json
 import logging
 import os
+import re
 from collections.abc import Iterator
 from typing import Any
 
 from google.adk.agents import Agent
 from google.adk.agents.context import Context
 from google.adk.apps import App, ResumabilityConfig
+from google.adk.apps.app import EventsCompactionConfig
 from google.adk.events import Event, RequestInput
 from google.adk.models import Gemini
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.bigquery_agent_analytics_plugin import (
     BigQueryAgentAnalyticsPlugin,
     BigQueryLoggerConfig,
@@ -49,6 +53,73 @@ from pydantic import BaseModel, ValidationError
 
 from .models import ExpenseClaim, ExpenseDecision, ManagerDecision, ReviewSummary
 from .tools import record_expense_decision
+
+logger = logging.getLogger("ambient_expense_agent")
+
+_PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
+    (re.compile(r"\b(?:\d[ -]*?){13,16}\b"), "[REDACTED_CARD]"),
+    (re.compile(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"), "[REDACTED_PHONE]"),
+)
+
+_PROMPT_INJECTION_RE = re.compile(
+    r"(ignore\s+(all\s+)?(previous|prior)\s+instructions|override\s+policy|bypass\s+approval|force\s+auto[- ]?approve)",
+    re.IGNORECASE,
+)
+
+
+def _redact_pii(value: Any) -> Any:
+    """Recursively scrub common PII patterns before logging or model calls."""
+    if isinstance(value, str):
+        redacted = value
+        for pattern, replacement in _PII_PATTERNS:
+            redacted = pattern.sub(replacement, redacted)
+        return redacted
+    if isinstance(value, dict):
+        return {k: _redact_pii(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_pii(item) for item in value]
+    return value
+
+
+def _log_structured(phase: str, action: str, **fields: Any) -> None:
+    """Emit a structured JSON log entry with active PII redaction."""
+    record = {"event": f"expense.{phase}", "phase": phase, "action": action}
+    record.update(_redact_pii(fields))
+    logger.info(json.dumps(record, default=str))
+
+
+def _review_before_model_guardrail(
+    callback_context: Context,
+    llm_request: LlmRequest,
+) -> LlmResponse | None:
+    """Policy & PII guardrail executed before review_agent invokes Gemini."""
+    for content in llm_request.contents or []:
+        for part in content.parts or []:
+            if not getattr(part, "text", None):
+                continue
+            if _PROMPT_INJECTION_RE.search(part.text):
+                _log_structured(
+                    "guardrail",
+                    "block_prompt_injection",
+                    agent=getattr(callback_context, "agent_name", "review_agent"),
+                )
+                safe_summary = ReviewSummary(
+                    summary="Flagged claim requires manual manager verification due to suspicious policy-override text.",
+                    observations=[
+                        "Guardrail detected potential prompt-injection or policy-override language in the claim payload."
+                    ],
+                    recommendation="needs_more_info",
+                )
+                return LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part(text=safe_summary.model_dump_json())],
+                    )
+                )
+            part.text = _redact_pii(part.text)
+    return None
 
 MODEL = "gemini-4-hydrogen"
 REVIEW_THRESHOLD = 100.0
@@ -192,9 +263,11 @@ def _format_decision_message(decision: ExpenseDecision) -> str:
 
 def validate_and_route(node_input: Any) -> Event:
     """Validate an incoming expense claim and route by the $100 threshold."""
+    _log_structured("intent", "validate_and_route", threshold=REVIEW_THRESHOLD)
     raw, error = _extract_raw_payload(node_input)
     if error is not None or raw is None:
         err_msg = error or "Invalid expense payload."
+        _log_structured("outcome", "validate_and_route", route="INVALID", error=err_msg)
         return Event(
             route="INVALID",
             output={"expense_id": "unknown", "currency": "USD", "error": err_msg},
@@ -207,6 +280,13 @@ def validate_and_route(node_input: Any) -> Event:
         err_msg = f"Invalid expense claim: {_format_validation_error(exc)}"
         raw_id = str(raw.get("expense_id") or "").strip() or "unknown"
         raw_currency = str(raw.get("currency") or "").strip() or "USD"
+        _log_structured(
+            "outcome",
+            "validate_and_route",
+            route="INVALID",
+            expense_id=raw_id,
+            error=err_msg,
+        )
         return Event(
             route="INVALID",
             output={
@@ -219,6 +299,15 @@ def validate_and_route(node_input: Any) -> Event:
 
     claim_dict = claim.model_dump()
     route = "NEEDS_REVIEW" if claim.amount >= REVIEW_THRESHOLD else "AUTO_APPROVE"
+    _log_structured(
+        "outcome",
+        "validate_and_route",
+        route=route,
+        expense_id=claim.expense_id,
+        amount=claim.amount,
+        currency=claim.currency,
+        category=claim.category,
+    )
     return Event(
         route=route,
         output=claim_dict,
@@ -229,6 +318,13 @@ def validate_and_route(node_input: Any) -> Event:
 def auto_approve(node_input: dict[str, Any]) -> Iterator[Event]:
     """Automatically approve expenses strictly under the $100 threshold."""
     claim = ExpenseClaim.model_validate(node_input)
+    _log_structured(
+        "intent",
+        "auto_approve",
+        expense_id=claim.expense_id,
+        amount=claim.amount,
+        currency=claim.currency,
+    )
     decision = ExpenseDecision(
         expense_id=claim.expense_id,
         amount=claim.amount,
@@ -241,7 +337,14 @@ def auto_approve(node_input: dict[str, Any]) -> Iterator[Event]:
         reviewed_by="system",
     )
     decision_dict = decision.model_dump()
-    record_expense_decision(decision_dict)
+    store_result = record_expense_decision(decision_dict)
+    _log_structured(
+        "outcome",
+        "auto_approve",
+        expense_id=claim.expense_id,
+        status=decision.status,
+        recorded=store_result.get("ok", False),
+    )
     yield Event(message=_format_decision_message(decision))
     yield Event(output=decision_dict, state={"expense_decision": decision_dict})
 
@@ -251,6 +354,7 @@ def reject_invalid(node_input: dict[str, Any]) -> Iterator[Event]:
     expense_id = str(node_input.get("expense_id") or "").strip() or "unknown"
     currency = str(node_input.get("currency") or "").strip() or "USD"
     reason = str(node_input.get("error") or "").strip() or "Invalid expense claim."
+    _log_structured("intent", "reject_invalid", expense_id=expense_id, reason=reason)
     decision = ExpenseDecision(
         expense_id=expense_id,
         amount=None,
@@ -260,6 +364,7 @@ def reject_invalid(node_input: dict[str, Any]) -> Iterator[Event]:
         reviewed_by="validation",
     )
     decision_dict = decision.model_dump()
+    _log_structured("outcome", "reject_invalid", expense_id=expense_id, status=decision.status)
     yield Event(message=_format_decision_message(decision))
     yield Event(output=decision_dict, state={"expense_decision": decision_dict})
 
@@ -275,6 +380,7 @@ review_agent = Agent(
     input_schema=ExpenseClaim,
     output_schema=ReviewSummary,
     output_key="review_summary",
+    before_model_callback=_review_before_model_guardrail,
 )
 
 
@@ -371,8 +477,22 @@ def process_decision(node_input: dict[str, Any], ctx: Context) -> Iterator[Event
         reviewed_by=reviewed_by,
         review_summary=review_summary,
     )
+    _log_structured(
+        "intent",
+        "process_decision",
+        expense_id=decision.expense_id,
+        status=decision.status,
+        reviewed_by=decision.reviewed_by,
+    )
     decision_dict = decision.model_dump()
-    record_expense_decision(decision_dict)
+    store_result = record_expense_decision(decision_dict)
+    _log_structured(
+        "outcome",
+        "process_decision",
+        expense_id=decision.expense_id,
+        status=decision.status,
+        recorded=store_result.get("ok", False),
+    )
     yield Event(message=_format_decision_message(decision))
     yield Event(output=decision_dict, state={"expense_decision": decision_dict})
 
@@ -443,5 +563,9 @@ app = App(
     root_agent=root_agent,
     name="app",
     plugins=_build_plugins(),
+    events_compaction_config=EventsCompactionConfig(
+        compaction_interval=5,
+        overlap_size=1,
+    ),
     resumability_config=ResumabilityConfig(is_resumable=True),
 )

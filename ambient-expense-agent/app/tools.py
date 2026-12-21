@@ -42,6 +42,7 @@ def record_expense_decision(decision: dict[str, Any]) -> dict[str, Any]:
         return {
             "ok": False,
             "error": "Invalid decision payload: expected a JSON object.",
+            "recovery": "Pass a dictionary containing expense_id, status ('approved'|'rejected'|'invalid'), reason, and reviewed_by.",
         }
     try:
         validated = ExpenseDecision.model_validate(decision)
@@ -50,7 +51,11 @@ def record_expense_decision(decision: dict[str, Any]) -> dict[str, Any]:
             f"{'.'.join(str(loc) for loc in err['loc']) or 'input'}: {err['msg']}"
             for err in exc.errors()
         )
-        return {"ok": False, "error": f"Invalid decision payload: {details}"}
+        return {
+            "ok": False,
+            "error": f"Invalid decision payload: {details}",
+            "recovery": "Fix the invalid or missing ExpenseDecision fields and retry record_expense_decision.",
+        }
 
     stored = validated.model_dump()
     _EXPENSE_STORE[validated.expense_id] = stored
@@ -68,11 +73,19 @@ def get_expense_decision(expense_id: str) -> dict[str, Any]:
         ``{"ok": False, "error": ...}`` on invalid input or missing record.
     """
     if not isinstance(expense_id, str) or not expense_id.strip():
-        return {"ok": False, "error": "expense_id is required"}
+        return {
+            "ok": False,
+            "error": "expense_id is required",
+            "recovery": "Provide a non-empty expense_id string (for example, 'EXP-1001') and retry get_expense_decision.",
+        }
 
     key = expense_id.strip()
     stored = _EXPENSE_STORE.get(key)
     if stored is None:
-        return {"ok": False, "error": f"No decision found for expense_id '{key}'"}
+        return {
+            "ok": False,
+            "error": f"No decision found for expense_id '{key}'",
+            "recovery": "Verify the expense_id or submit the claim through the workflow before querying its decision.",
+        }
 
     return {"ok": True, "decision": dict(stored)}

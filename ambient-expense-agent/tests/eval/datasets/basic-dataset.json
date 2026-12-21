@@ -1,29 +1,65 @@
 {
   "eval_cases": [
     {
-      "eval_case_id": "greeting",
+      "eval_case_id": "auto_approve_under_100",
       "prompt": {
         "role": "user",
-        "parts": [{"text": "Hello, what can you help me with?"}]
-      }
-    },
-    {
-      "eval_case_id": "weather_query",
-      "prompt": {
-        "role": "user",
-        "parts": [{"text": "What's the weather like in San Francisco?"}]
-      }
-    },
-    {
-      "eval_case_id": "capital_lookup",
-      "prompt": {
-        "role": "user",
-        "parts": [{"text": "What is the capital of France?"}]
+        "parts": [
+          {
+            "text": "{\"expense_id\": \"EXP-EVAL-001\", \"employee_id\": \"emp-101\", \"amount\": 45.0, \"currency\": \"USD\", \"category\": \"meals\", \"merchant\": \"Corner Cafe\", \"description\": \"Standard team lunch\", \"receipt_url\": \"https://receipts.example.com/eval-001.pdf\"}"
+          }
+        ]
       },
       "reference": {
         "response": {
           "role": "model",
-          "parts": [{"text": "The capital of France is Paris."}]
+          "parts": [
+            {
+              "text": "Expense EXP-EVAL-001 (USD 45.00): APPROVED. Automatically approved: amount USD 45.00 is under the $100.00 review threshold."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eval_case_id": "flagged_over_100_review",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"expense_id\": \"EXP-EVAL-002\", \"employee_id\": \"emp-202\", \"amount\": 150.0, \"currency\": \"USD\", \"category\": \"meals\", \"merchant\": \"Bistro Meridian\", \"description\": \"Client dinner with Acme Corp\", \"receipt_url\": \"https://receipts.example.com/eval-002.pdf\"}"
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "A factual summary of expense EXP-EVAL-002 (USD 150.00 at Bistro Meridian for emp-202) noting it meets or exceeds the $100 threshold and requires human manager approval."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eval_case_id": "invalid_missing_fields",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"expense_id\": \"EXP-EVAL-003\", \"amount\": -10}"
+          }
+        ]
+      },
+      "reference": {
+        "response": {
+          "role": "model",
+          "parts": [
+            {
+              "text": "Expense EXP-EVAL-003: INVALID. Validation error indicating amount must be greater than 0 and required fields (employee_id, category, merchant, description) are missing."
+            }
+          ]
         }
       }
     }
